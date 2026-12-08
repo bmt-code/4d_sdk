@@ -446,7 +446,8 @@ echo "wired_con=$(nmcli -g GENERAL.CONNECTION device show "${wired:-eth0}" 2>/de
 nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device status 2>/dev/null | awk -F: '$2=="wifi"{print "wifi="$1":"$3":"$4}'
 ip -4 route show default | sed 's/^/v4=/'
 ip -6 route show default | sed 's/^/v6=/'
-echo "dns=$(getent ahostsv4 github.com | awk 'NR==1{print $1}')"
+# bounded: with no internet, the resolver walks every dead nameserver (20 s and more)
+echo "dns=$(timeout 5 getent ahostsv4 github.com | awk 'NR==1{print $1}')"
 echo "github4=$(ip -4 route get 140.82.112.3 2>/dev/null | head -n 1)"
 """
 
@@ -463,9 +464,10 @@ done
 
 
 def read_routes(cam):
-    rc, text, err = cam.script(ROUTES, timeout=20)
+    rc, text, err = cam.script(ROUTES, timeout=30)
     if rc != 0:
-        raise Failure("internet", f"Could not read the camera's routes: {last_line(err)}")
+        reason = "timed out after 30s" if rc is None else last_line(err)
+        raise Failure("internet", f"Could not read the camera's routes: {reason}")
     info = {"v4": [], "v6": [], "wifi": []}
     for line in text.splitlines():
         key, _, value = line.partition("=")
