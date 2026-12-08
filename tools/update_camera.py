@@ -652,6 +652,49 @@ sudo -n nmcli --wait 45 connection up "$name"
 """
 
 
+# Sets the Wi-Fi country (regulatory domain) to $1; without it a Pi 5 sees no 5 GHz
+# networks. Saved on the kernel command line, as raspi-config does, so it survives
+# reboots; applied live with iw when installed. Prints "ok", "live" or "reboot".
+WIFI_COUNTRY = r"""
+set -eu
+c=$1
+live() {
+  if command -v iw >/dev/null; then iw reg get 2>/dev/null | grep -q "country $c:"
+  else [ "$(cat /sys/module/cfg80211/parameters/ieee80211_regdom 2>/dev/null)" = "$c" ]; fi
+}
+if live; then echo ok; exit 0; fi
+f=/boot/firmware/cmdline.txt; [ -f "$f" ] || f=/boot/cmdline.txt
+sudo -n sed -i -e 's/[[:space:]]*cfg80211.ieee80211_regdom=[^[:space:]]*//' \
+  -e "1s/\$/ cfg80211.ieee80211_regdom=$c/" "$f"
+if command -v iw >/dev/null && sudo -n iw reg set "$c" && sleep 2 && live; then echo live; else echo reboot; fi
+"""
+
+
+def ensure_wifi_country(cam, out, country, reboot_timeout):
+    """The camera's Wi-Fi country is country, rebooting it when that is the only way."""
+    rc, text, err = cam.script(WIFI_COUNTRY, country, timeout=30)
+    if rc != 0:
+        reason = "timed out" if rc is None else last_line(err or text)
+        raise Failure("wifi", f"Could not set the camera's Wi-Fi country to {country}: {reason}")
+    state = last_line(text)
+    if state == "ok":
+        out.check("Wi-Fi country", True, country)
+        return
+    if state == "live":
+        out.check("Wi-Fi country", True, f"set to {country}")
+        return
+    out.info(f"Wi-Fi country set to {country}: the camera reboots to apply it")
+    boot = cam.boot_id()
+    cam.run("sudo -n systemctl reboot", timeout=15)
+    wait_reboot(cam, out, boot, reboot_timeout)
+    if cam.sudo_password:  # /dev/shm was emptied by the reboot
+        cam.provide_askpass()
+    rc, text, _ = cam.script(WIFI_COUNTRY, country, timeout=30)
+    if rc != 0 or last_line(text) != "ok":
+        raise Failure("wifi", f"The camera's Wi-Fi country is still not {country} after the reboot")
+    out.check("Wi-Fi country", True, f"{country} after a reboot")
+
+
 def camera_scan(cam):
     rc, text, _ = cam.run("sudo -n nmcli -t -f SSID,SIGNAL,SECURITY device wifi list --rescan yes", timeout=30)
     seen = {}
@@ -667,6 +710,7 @@ def camera_scan(cam):
 def join_wifi(cam, out, args, secrets, interactive):
     """Puts the camera on a Wi-Fi network and waits until it reaches GitHub."""
     ssid, psk = args.wifi_ssid, secrets.values.get("wifi_psk")
+    ensure_wifi_country(cam, out, args.wifi_country, args.reboot_timeout)
     scan = camera_scan(cam)
     if scan:
         out.info("Networks the camera sees: " + ", ".join(f"{s} ({sig}%)" for s, (sig, _) in scan[:8]))
@@ -1118,6 +1162,8 @@ def main(argv=None):
                    help="trust a camera whose host key changed (reflashed or swapped)")
     p.add_argument("--firmware-dir", help="firmware folder on the camera, when the service does not say")
     p.add_argument("--wifi-ssid", help="Wi-Fi network for the camera, when it has no internet")
+    p.add_argument("--wifi-country", default="US", type=str.upper,
+                   help="Wi-Fi country set on the camera before it joins (default US: 5 GHz)")
     share = p.add_mutually_exclusive_group()
     share.add_argument("--share-wifi", action="store_true", default=None,
                        help="give the camera this computer's Wi-Fi without asking")
